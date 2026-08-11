@@ -1,0 +1,32 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(nvidia-smi --query-gpu=index,memory.used,memory.total,utilization.gpu --format=csv)",
+      "Read(//data/xiaomeng/anaconda3/envs/QwenVL/bin/**)",
+      "Bash(/data/xiaomeng/anaconda3/envs/QwenVL/bin/python -c \"import transformers, torch; print\\('transformers', transformers.__version__, 'torch', torch.__version__\\)\")",
+      "Bash(CUDA_VISIBLE_DEVICES=0 /data/xiaomeng/anaconda3/envs/QwenVL/bin/python debug_gen.py)",
+      "Bash(echo \"exit: $?\")",
+      "Read(//tmp/**)",
+      "Bash(CUDA_VISIBLE_DEVICES=0 /data/xiaomeng/anaconda3/envs/QwenVL/bin/python debug_gen2.py)",
+      "Bash(/data/xiaomeng/anaconda3/envs/QwenVL/bin/python -c \"import peft; print\\(peft.__version__\\)\")",
+      "Read(//data/xiaomeng/anaconda3/envs/QwenVL/lib/python3.10/site-packages/peft/**)",
+      "Bash(CUDA_VISIBLE_DEVICES=0 /data/xiaomeng/anaconda3/envs/QwenVL/bin/python debug_gen3.py)",
+      "Bash(CUDA_VISIBLE_DEVICES=0 /data/xiaomeng/anaconda3/envs/QwenVL/bin/python debug_gen4.py)",
+      "Bash(/data/xiaomeng/anaconda3/envs/QwenVL/bin/python *)",
+      "Read(//data/xiaomeng/dataset/data/vizwiz/**)",
+      "Bash(python3 -c \"import json; d=json.load\\(open\\('/data/xiaomeng/dataset/data/vizwiz/annotations/vizwiz_val_annotations.json'\\)\\); print\\('items:', len\\(d\\)\\)\")",
+      "Bash(python -c ' *)",
+      "Bash(nvidia-smi --query-gpu=index,memory.used,memory.total,utilization.gpu --format=csv,noheader)",
+      "Bash(tee /tmp/verify_fix.log)",
+      "Bash(/data/xiaomeng/anaconda3/envs/QwenVL/bin/python debug_verify_fix.py)",
+      "Bash(echo \"EXIT=$?\")",
+      "Bash(PYTHONPATH=/data/xiaomeng/model/CL/InternVL2-CAMoE-SE CUDA_VISIBLE_DEVICES=3 timeout 570 /data/xiaomeng/anaconda3/envs/QwenVL/bin/torchrun --nproc_per_node=1 --master_port=29599 /data/xiaomeng/model/CL/InternVL2-CAMoE-SE/internvl_chat/eval/caption/evaluate_caption.py --checkpoint /data/xiaomeng/model/CL/InternVL2-CAMoE-SE/checkpoints/0731SE01camoe/1_InternVL2-2B-vizwiz_caption --datasets vizwiz-caption-val --dynamic --batch-size 1)",
+      "Bash(PYTHONPATH=/data/xiaomeng/model/CL/InternVL2-CAMoE-SE CUDA_VISIBLE_DEVICES=3 timeout 570 /data/xiaomeng/anaconda3/envs/QwenVL/bin/torchrun --nproc_per_node=1 --master_port=29598 /data/xiaomeng/model/CL/InternVL2-CAMoE-SE/internvl_chat/eval/vqa/evaluate_multi_choice.py --checkpoint /data/xiaomeng/model/CL/InternVL2-CAMoE-SE/checkpoints/0731SE01camoe/1_InternVL2-2B-vizwiz_caption --datasets iconqa_test --dynamic --batch-size 1)",
+      "Bash(rm -f debug_verify_fix.py debug_verify_batch.py)",
+      "Bash(rm -rf /tmp/minieval /tmp/verify_fix.log /tmp/verify_batch.log)",
+      "Bash(nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader)",
+      "Bash(CUDA_VISIBLE_DEVICES=0 timeout 900 /data/xiaomeng/anaconda3/envs/QwenVL/bin/python debug_verify_task9.py)",
+      "Bash(CUDA_VISIBLE_DEVICES=0 timeout 1200 /data/xiaomeng/anaconda3/envs/QwenVL/bin/python debug_verify_task9.py)"
+    ]
+  }
+}

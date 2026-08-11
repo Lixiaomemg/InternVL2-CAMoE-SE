@@ -1,0 +1,23 @@
+# ===== 大文件 / 训练产物（不入库） =====
+# 模型检查点（每个 111GB，绝不能入库）
+checkpoints/
+*.safetensors
+*.bin
+*.pth
+*.pt
+
+# 数据（符号链接到 /data/xiaomeng/dataset/data）
+data/
+
+# 评估结果 / 日志 / 缓存
+results/
+results1/
+SE01camoe_results/
+fast_results/
+*.log
+__pycache__/
+*.pyc
+
+# 环境
+.env
+.DS_Store
