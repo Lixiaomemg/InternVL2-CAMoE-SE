@@ -44,6 +44,17 @@ FAST_SCALE=${FAST_SCALE:-0.2}
 SHARED_LR_SCALE=${SHARED_LR_SCALE:-0.2}
 SHARED_ANCHOR_LAMBDA=${SHARED_ANCHOR_LAMBDA:-1e-3}
 
+# ---------- OPD 超参（默认关闭；开启后：教师=全 token，学生=预算 top-k 主动剪枝）----------
+# 用法：USE_OPD=True OPD_KEEP_RATIO=0.5 FAST_BASE_DIR=checkpoints/opd4 bash fast_train.sh
+USE_OPD=${USE_OPD:-False}
+OPD_KEEP_RATIO=${OPD_KEEP_RATIO:-0.5}
+OPD_TAU=${OPD_TAU:-1.0}
+OPD_TEMPERATURE=${OPD_TEMPERATURE:-2.0}
+OPD_LOSS_WEIGHT=${OPD_LOSS_WEIGHT:-1.0}
+OPD_MARGIN_WEIGHT=${OPD_MARGIN_WEIGHT:-0.01}
+OPD_EVIDENCE_DEG=${OPD_EVIDENCE_DEG:-True}
+OPD_DROP_EVAL=${OPD_DROP_EVAL:-True}
+
 mkdir -p "$CONTINUAL_BASE_DIR"
 
 # ---------- 任务配置: 任务名:元数据路径:Batch_Size:Epochs ----------
@@ -105,6 +116,14 @@ for i in "${!TASK_CONFIGS[@]}"; do
     --cka_loss_weight 0.1 \
     --shared_lr_scale ${SHARED_LR_SCALE} \
     --shared_anchor_lambda ${SHARED_ANCHOR_LAMBDA} \
+    --use_opd ${USE_OPD} \
+    --opd_keep_ratio ${OPD_KEEP_RATIO} \
+    --opd_tau ${OPD_TAU} \
+    --opd_temperature ${OPD_TEMPERATURE} \
+    --opd_loss_weight ${OPD_LOSS_WEIGHT} \
+    --opd_margin_weight ${OPD_MARGIN_WEIGHT} \
+    --opd_evidence_deg ${OPD_EVIDENCE_DEG} \
+    --opd_drop_eval ${OPD_DROP_EVAL} \
     --dataloader_num_workers 4 \
     --bf16 True \
     --num_train_epochs ${EPOCHS} \

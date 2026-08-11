@@ -105,8 +105,70 @@ class InternVLChatModel(PreTrainedModel):
 
         if config.use_llm_lora:
             self.wrap_llm_lora(r=config.use_llm_lora, lora_alpha=2 * config.use_llm_lora)
-            
+
+        # ===== OPD 视觉 token 剪枝（默认关闭，use_opd=True 才构建）=====
+        self.use_opd = getattr(config, "use_opd", False)
+        if self.use_opd:
+            # selector 输出每个视觉 token 的保留分数（值越大越应保留）
+            self.visual_token_selector = nn.Sequential(
+                nn.Linear(llm_hidden_size, llm_hidden_size // 2),
+                nn.GELU(),
+                nn.Linear(llm_hidden_size // 2, 1),
+            )
+        else:
+            self.visual_token_selector = None
+
         self.post_init()
+
+    # =====================================================================
+    # OPD：可微 Top-K 视觉 token 选择器（Gumbel-STE）
+    #   与 softmax 门控不同，top-k 保证每张图精确保留 k 个 token，
+    #   消除 "无预算 → 塌缩成全丢弃" 的失败模式。
+    # =====================================================================
+    def gumbel_topk_mask(self, logits: torch.Tensor, keep_ratio: float,
+                         tau: float = 1.0, hard: bool = True, eps: float = 1e-10):
+        """
+        logits: [N, 1]（每个视觉 token 一个保留分数）
+        返回: [N, 1] 的软/硬 mask。训练时用 Gumbel 噪声 + STE；推理时直接 top-k 硬截断。
+        """
+        scores = logits.squeeze(-1)            # [N]
+        n = scores.numel()
+        k = max(1, min(n, int(n * keep_ratio)))
+        if self.training:
+            u = torch.rand_like(scores)
+            gumbel = -torch.log(-torch.log(u + eps) + eps)
+            noisy = scores + gumbel
+            soft = torch.sigmoid(noisy / tau)  # 软权重（可微）
+        else:
+            soft = torch.sigmoid(scores)
+        topk_vals, topk_idx = torch.topk(noisy if self.training else scores, k, dim=0)
+        hard_mask = torch.zeros_like(scores).scatter_(0, topk_idx, 1.0)
+        if hard and self.training:
+            # 直通估计器：正传用硬 mask，反传用 soft 的梯度
+            mask = hard_mask + (soft - soft.detach())
+        else:
+            mask = hard_mask.float() if hard else soft
+        return mask.unsqueeze(-1), k
+
+    def compute_evidence_weight(self, teacher_full, teacher_deg, valid_mask, T=1.0):
+        """
+        视觉证据依赖度（Med-OPD 的 MEA 思想）：
+          w_t = KL(p_teacher(y_t|全图) || p_teacher(y_t|图像退化))
+        依赖视觉证据越强的 token，w_t 越大 → 蒸馏时越该重点监督。
+        输入都是 logits [num_valid, vocab]。
+        """
+        pf = F.softmax(teacher_full / T, dim=-1)
+        pd = F.softmax(teacher_deg / T, dim=-1)
+        # KL(p_full || p_deg) = Σ pf·log(pf/pd) >= 0：图像退化后教师置信度变化越大 → 越依赖视觉
+        # ⚠️ 注意方向：Σ pf·log_pd - Σ pf·log_pf = -KL，是反的；这里用 log_pf - log_pd
+        log_pf = (pf + 1e-10).log()
+        log_pd = (pd + 1e-10).log()
+        w = (pf * (log_pf - log_pd)).sum(dim=-1)  # [num_valid]
+        # 与 valid_mask 对齐（valid_mask 是 bool），非标签位置权重 0
+        w = w * valid_mask.to(w.dtype)
+        if w.sum() > 0:
+            w = w / w.sum() * valid_mask.sum().to(w.dtype)  # 归一化：均值=1
+        return w.detach()
 
     def compute_cka_loss(self, vis_features, text_features):
         if vis_features.size(0) <= 1 or text_features.size(0) <= 1:
@@ -144,7 +206,7 @@ class InternVLChatModel(PreTrainedModel):
         
         return (1.0 - cka).to(vis_features.dtype)
 
-    def update_and_route_experts(self, pixel_values, task_id):
+    def update_and_route_experts(self, pixel_values, task_id, update_prototype=True):
         # 共享专家（索引 0）永远激活。返回值传给 set_expert_masks，
         # 其中 set_expert_masks 也会强制保留索引 0，这里显式返回双保险。
         # 推理阶段 (Task-Free)：无任务边界，完全基于视觉全局特征检索历史原型
@@ -166,16 +228,18 @@ class InternVLChatModel(PreTrainedModel):
             return [0, best_old_expert_idx]
 
         # 训练阶段：直接使用 Task ID 激活对应的新专家（共享专家恒激活），并动量更新原型（供推理用）
-        with torch.no_grad():
-            patch_embeds = self.vision_model.embeddings.patch_embedding(pixel_values.to(self.dtype))
-            batch_feature = patch_embeds.flatten(2).transpose(1, 2).mean(dim=1).mean(dim=0).float()
+        if update_prototype:
+            with torch.no_grad():
+                patch_embeds = self.vision_model.embeddings.patch_embedding(pixel_values.to(self.dtype))
+                batch_feature = patch_embeds.flatten(2).transpose(1, 2).mean(dim=1).mean(dim=0).float()
 
-            # 原型池只存任务专家（expert_id 1..T -> 原型索引 0..T-1），共享专家无原型
-            old_proto = self.expert_prototypes[task_id - 1]
-            if old_proto.sum() == 0:
-                self.expert_prototypes[task_id - 1] = batch_feature
-            else:
-                self.expert_prototypes[task_id - 1] = 0.9 * old_proto + 0.1 * batch_feature
+                # 原型池只存任务专家（expert_id 1..T -> 原型索引 0..T-1），共享专家无原型
+                old_proto = self.expert_prototypes[task_id - 1]
+                if old_proto.sum() == 0:
+                    self.expert_prototypes[task_id - 1] = batch_feature
+                else:
+                    self.expert_prototypes[task_id - 1] = 0.9 * old_proto + 0.1 * batch_feature
+        # update_prototype=False（OPD 教师前向）：只返回专家激活，不更新原型
 
         return [0, task_id]
 
@@ -213,20 +277,28 @@ class InternVLChatModel(PreTrainedModel):
                 output_attentions: Optional[bool] = None, output_hidden_states: Optional[bool] = None,
                 return_dict: Optional[bool] = None, statistics: Optional[torch.LongTensor] = None,
                 loss_weight: Optional[List] = None, loss_reduction_all_gather: Optional[bool] = False,
+                # ===== OPD：教师 logits 由 trainer 前向传入；教师前向 enable_token_drop=False =====
+                teacher_logits: Optional[torch.FloatTensor] = None,
+                teacher_deg_logits: Optional[torch.FloatTensor] = None,
+                enable_token_drop: Optional[bool] = None,
+                mask_all_visual: bool = False,
+                update_prototype: bool = True,
         ) -> Union[Tuple, CausalLMOutputWithPast]:
             return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
             use_cka_loss = getattr(self.config, "use_cka_loss", False)
-            if use_cka_loss and self.training:
-                # 强制输出隐层状态，以提取 LLM 的深层文本特征
+            use_opd = getattr(self, "use_opd", False)
+            if (use_cka_loss or use_opd) and self.training and labels is not None:
+                # 强制输出隐层状态，以提取 LLM 的深层文本特征（CKA）与 OPD 诊断。
+                # labels is None 的教师前向不强制，节省显存。
                 output_hidden_states = True
 
             image_flags = image_flags.squeeze(-1)
             input_embeds = self.language_model.get_input_embeddings()(input_ids).clone()
-            
+
             task_id = getattr(self.config, "task_id", 1)
-            active_experts = self.update_and_route_experts(pixel_values, task_id)
-            
+            active_experts = self.update_and_route_experts(pixel_values, task_id, update_prototype=update_prototype)
+
             # 双端 MoE：同时通知视觉模型和语言模型当前应激活的专家
             if hasattr(self.vision_model, "set_expert_masks"):
                 self.vision_model.set_expert_masks(active_experts)
@@ -235,15 +307,41 @@ class InternVLChatModel(PreTrainedModel):
 
             vit_embeds = self.extract_feature(pixel_values)
             vit_embeds = vit_embeds[image_flags == 1]
-            
+            # 未剪枝视觉特征备份：CKA 用它，避免“剪枝稀疏化”与“跨模态对齐”互相打架
+            vit_embeds_orig = vit_embeds
+
+            # ===== OPD 视觉 token 剪枝（预算 top-k）=====
+            # do_drop：训练与推理默认都剪（on-policy 一致）；教师前向显式 enable_token_drop=False
+            do_drop = use_opd and self.visual_token_selector is not None and (
+                enable_token_drop if enable_token_drop is not None
+                else (self.training or getattr(self.config, "opd_drop_eval", True)))
+            keep_mask = token_keep_logits = None
+            if do_drop:
+                token_keep_logits = self.visual_token_selector(vit_embeds)   # [N_vit, 1]
+                keep_ratio = getattr(self.config, "opd_keep_ratio", 0.5)
+                keep_mask, _k = self.gumbel_topk_mask(
+                    token_keep_logits, keep_ratio=keep_ratio,
+                    tau=getattr(self.config, "opd_tau", 1.0), hard=True)
+                vit_embeds = vit_embeds * keep_mask
+            if mask_all_visual:
+                # 退化教师：视觉输入整体 mask 掉 → 教师只能靠文本先验预测
+                vit_embeds = torch.zeros_like(vit_embeds)
+
             B, N, C = input_embeds.shape
             input_embeds = input_embeds.reshape(B * N, C)
             input_ids_flat = input_ids.reshape(B * N)
             selected = (input_ids_flat == self.img_context_token_id)
-            
+
             vit_embeds_flat = vit_embeds.reshape(-1, C)
             input_embeds[selected] = vit_embeds_flat
             input_embeds = input_embeds.reshape(B, N, C)
+
+            # 被丢弃的视觉 token 退出注意力计算（mask 而非 compact，保持序列长度与教师 logits 对齐）
+            if do_drop and keep_mask is not None and attention_mask is not None:
+                attention_mask = attention_mask.clone()
+                attention_mask_flat = attention_mask.reshape(-1)
+                attention_mask_flat[selected] = attention_mask_flat[selected] * keep_mask.reshape(-1).long()
+                attention_mask = attention_mask_flat.reshape(B, N)
 
             outputs = self.language_model(
                 inputs_embeds=input_embeds, attention_mask=attention_mask, position_ids=position_ids,
@@ -257,22 +355,61 @@ class InternVLChatModel(PreTrainedModel):
                 shift_logits = logits[..., :-1, :].contiguous()
                 shift_labels = labels[..., 1:].contiguous()
                 loss_fct = CrossEntropyLoss()
-                shift_logits = shift_logits.view(-1, self.language_model.config.vocab_size)
-                shift_labels = shift_labels.view(-1).to(shift_logits.device)
-                
-                valid_labels_count = (shift_labels != -100).sum()
+                shift_logits_flat = shift_logits.view(-1, self.language_model.config.vocab_size)
+                shift_labels_flat = shift_labels.view(-1).to(shift_logits.device)
+
+                valid_labels_count = (shift_labels_flat != -100).sum()
                 if valid_labels_count == 0:
-                    loss = torch.nan_to_num(shift_logits.sum()) * 0.0
+                    loss = torch.nan_to_num(shift_logits_flat.sum()) * 0.0
                 else:
-                    loss = loss_fct(shift_logits, shift_labels)
+                    loss = loss_fct(shift_logits_flat, shift_labels_flat)
 
                 if torch.isnan(loss):
-                    loss = torch.nan_to_num(shift_logits.sum()) * 0.0
+                    loss = torch.nan_to_num(shift_logits_flat.sum()) * 0.0
 
-                # 初始化 CKA 报告变量（供最外层返回对象挂载）
-                ce_loss_report = cka_loss_report = None
+                # 初始化报告变量（供最外层返回对象挂载）
+                ce_loss_report = cka_loss_report = opd_loss_report = None
                 ce_loss_comp = cka_loss_comp = None
+                keep_ratio_report = None
 
+                # ===== OPD 蒸馏损失（仅学生前向 + 有教师信号时）=====
+                if self.training and use_opd and do_drop and teacher_logits is not None:
+                    T = getattr(self.config, "opd_temperature", 2.0)
+                    valid = (shift_labels_flat != -100)
+                    if valid.sum() > 0:
+                        vocab_size = self.language_model.config.vocab_size
+                        tt = teacher_logits[..., :-1, :].reshape(-1, vocab_size)[valid]
+                        st = shift_logits_flat[valid]
+                        # 只对标签位置蒸馏（修复旧实现 KL 覆盖非标签/填充位置的问题）
+                        kl = F.kl_div(
+                            F.log_softmax(st / T, dim=-1),
+                            F.softmax(tt / T, dim=-1),
+                            reduction='none').sum(-1)                      # [num_valid]
+                        # 证据加权：越依赖视觉证据的 token 监督越强（Med-OPD MEA）
+                        if getattr(self.config, "opd_evidence_deg", True) and teacher_deg_logits is not None:
+                            dt = teacher_deg_logits[..., :-1, :].reshape(-1, vocab_size)[valid]
+                            ones = torch.ones(tt.size(0), device=tt.device).bool()
+                            w = self.compute_evidence_weight(tt, dt, ones, T)
+                            kl = kl * w
+                        kl_loss = kl.mean()
+
+                        # 决策质量奖励：让保留分数整体高于丢弃分数（强化 top-k 判别性）
+                        margin_loss = torch.tensor(0.0, device=logits.device)
+                        margin_weight = getattr(self.config, "opd_margin_weight", 0.01)
+                        if margin_weight > 0 and token_keep_logits is not None:
+                            s = torch.sigmoid(token_keep_logits.squeeze(-1))
+                            n = s.numel()
+                            k = max(1, min(n, int(n * getattr(self.config, "opd_keep_ratio", 0.5))))
+                            if 0 < k < n:
+                                margin_loss = s.topk(k).values.mean() - s.topk(n - k, largest=False).values.mean()
+
+                        loss = (loss
+                                + getattr(self.config, "opd_loss_weight", 1.0) * kl_loss
+                                + margin_weight * (1.0 - margin_loss))
+                        opd_loss_report = kl_loss.detach()
+                        keep_ratio_report = keep_mask.mean().item()
+
+                # ===== CKA：视觉用“未剪枝”输入特征，避免与 sparsity 冲突 =====
                 if self.training and use_cka_loss and outputs.hidden_states is not None:
                     # 获取 LLM 最后一层的输出特征 (已融合文本专家的知识)
                     final_hidden_states = outputs.hidden_states[-1]
@@ -287,11 +424,11 @@ class InternVLChatModel(PreTrainedModel):
                     elif cka_mode == "shallow":
                         # 浅对浅：视觉用输入层（vit_embeds），文本用第一层 transformer 之后
                         first_hidden_flat = outputs.hidden_states[1].reshape(B * N, -1)
-                        vis_expert_outputs = vit_embeds_flat
+                        vis_expert_outputs = vit_embeds_orig
                         text_expert_outputs = first_hidden_flat[~selected]
                     else:
                         # current（默认）：视觉用输入层，文本用最后一层
-                        vis_expert_outputs = vit_embeds_flat
+                        vis_expert_outputs = vit_embeds_orig
                         text_expert_outputs = final_hidden_flat[~selected]
 
                     cka_loss = self.compute_cka_loss(vis_expert_outputs, text_expert_outputs)
@@ -319,6 +456,9 @@ class InternVLChatModel(PreTrainedModel):
                 output_obj.cka_loss = cka_loss_report
                 output_obj.ce_loss_comp = ce_loss_comp
                 output_obj.cka_loss_comp = cka_loss_comp
+            if opd_loss_report is not None:
+                output_obj.opd_loss = opd_loss_report
+                output_obj.keep_ratio = keep_ratio_report
             return output_obj
 
     def pixel_shuffle(self, x, scale_factor=0.5):
@@ -487,6 +627,16 @@ class InternVLChatModel(PreTrainedModel):
                 vit_embeds = visual_features
             else:
                 vit_embeds = self.extract_feature(pixel_values)
+            # ===== OPD 推理剪枝（on-policy：与训练一样主动丢弃冗余视觉 token）=====
+            # generate() 不走 forward()，这里手动复刻剪枝逻辑，保证推理与训练行为一致
+            opd_keep_mask = None
+            if getattr(self, "use_opd", False) and self.visual_token_selector is not None \
+                    and getattr(self.config, "opd_drop_eval", True):
+                keep_ratio = getattr(self.config, "opd_keep_ratio", 0.5)
+                opd_keep_mask, _k = self.gumbel_topk_mask(
+                    self.visual_token_selector(vit_embeds),
+                    keep_ratio=keep_ratio, tau=getattr(self.config, "opd_tau", 1.0), hard=True)
+                vit_embeds = vit_embeds * opd_keep_mask
             input_embeds = self.language_model.get_input_embeddings()(input_ids)
             B, N, C = input_embeds.shape
             input_embeds = input_embeds.reshape(B * N, C)
@@ -500,6 +650,7 @@ class InternVLChatModel(PreTrainedModel):
             input_embeds = input_embeds.reshape(B, N, C)
         else:
             input_embeds = self.language_model.get_input_embeddings()(input_ids)
+            opd_keep_mask = None
             
         # ------------------------------------------------------------------
         # 自包含解码循环：不使用 language_model.generate()。
@@ -528,6 +679,13 @@ class InternVLChatModel(PreTrainedModel):
                                         dtype=torch.long, device=device)
         else:
             attention_mask = attention_mask.to(device)
+
+        # OPD：被丢弃的视觉 token 也退出注意力计算（仅 prefill 的图像位置）
+        if opd_keep_mask is not None:
+            attention_mask = attention_mask.clone()
+            am_flat = attention_mask.reshape(-1)
+            am_flat[selected] = am_flat[selected] * opd_keep_mask.reshape(-1).long()
+            attention_mask = am_flat.reshape(batch_size, -1)
 
         eos_token_id = defaults['eos_token_id']
         if eos_token_id is None:

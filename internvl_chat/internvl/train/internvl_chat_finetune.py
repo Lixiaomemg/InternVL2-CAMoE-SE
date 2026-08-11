@@ -109,6 +109,15 @@ class ModelArguments:
     # ===== Shared Expert 超参 =====
     shared_lr_scale: float = field(default=0.2, metadata={'help': '共享专家（索引0）相对主学习率的缩放，默认 0.2x'})
     shared_anchor_lambda: float = field(default=1e-3, metadata={'help': '共享专家 L2 锚定到 task-1 状态的权重 lambda'})
+    # ===== OPD（On-Policy Distillation）视觉 token 剪枝 =====
+    use_opd: bool = field(default=False, metadata={'help': '是否开启 OPD：全 token 教师蒸馏主动剪枝的学生'})
+    opd_keep_ratio: float = field(default=0.5, metadata={'help': '视觉 token 保留比例（预算 top-k）'})
+    opd_tau: float = field(default=1.0, metadata={'help': 'Gumbel-STE 温度'})
+    opd_temperature: float = field(default=2.0, metadata={'help': 'KL 蒸馏温度 T'})
+    opd_loss_weight: float = field(default=1.0, metadata={'help': 'OPD KL 蒸馏损失的权重'})
+    opd_margin_weight: float = field(default=0.01, metadata={'help': '决策质量奖励权重（保留分>丢弃分）'})
+    opd_evidence_deg: bool = field(default=True, metadata={'help': '用退化图像教师计算证据加权（Med-OPD MEA）；False 则均匀加权'})
+    opd_drop_eval: bool = field(default=True, metadata={'help': '推理/评估时是否同样剪枝（on-policy 一致）'})
 @dataclass
 class DataTrainingArguments:
     max_seq_length: int = field(default=8192)
@@ -593,6 +602,8 @@ class CAMoETrainer(Trainer):
                 continue
             # 共享专家标志：lora_A/B 的索引 0（约定索引 0 = 共享专家）
             is_shared = (".lora_A.default.0." in name) or (".lora_B.default.0." in name)
+            # OPD selector 是跨任务共享组件，同样低学习率，防止被单一任务带偏
+            is_shared = is_shared or ("visual_token_selector" in name)
             if is_shared:
                 shared_params.append(param)
             elif any(nd in name for nd in no_decay):
@@ -610,21 +621,46 @@ class CAMoETrainer(Trainer):
         return optimizer_grouped_parameters
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
-        if getattr(self.args, "use_camoe", False):
+        use_camoe = getattr(self.args, "use_camoe", False)
+        use_opd = getattr(self.args, "use_opd", False)
+
+        if use_camoe and use_opd and model.training:
+            # ===== OPD：先跑“全 token 教师”，再让“剪枝学生”去蒸馏教师 =====
+            # 教师前向：不剪枝、不更新原型、无梯度；退化教师用于证据加权（Med-OPD MEA）
+            t_inputs = {k: v for k, v in inputs.items() if k != "labels"}
+            with torch.no_grad():
+                teacher_out = model(**t_inputs, enable_token_drop=False, update_prototype=False,
+                                    output_hidden_states=False)
+                teacher_logits = teacher_out.logits.detach()
+                teacher_deg_logits = None
+                if getattr(self.args, "opd_evidence_deg", True):
+                    deg_out = model(**t_inputs, enable_token_drop=False, update_prototype=False,
+                                    mask_all_visual=True, output_hidden_states=False)
+                    teacher_deg_logits = deg_out.logits.detach()
+            # 学生前向：主动剪枝视觉 token，蒸馏教师 logits
+            outputs = model(**inputs, teacher_logits=teacher_logits,
+                            teacher_deg_logits=teacher_deg_logits,
+                            enable_token_drop=True, update_prototype=True,
+                            output_hidden_states=True)
+        elif use_camoe:
             outputs = model(**inputs, output_hidden_states=True)
         else:
             outputs = model(**inputs)
 
         base_loss = outputs.loss
-        if not getattr(self.args, "use_camoe", False):
+        if not use_camoe:
             return (base_loss, outputs) if return_outputs else base_loss
 
-        # ===== 在训练日志中分别输出 CE loss 和 CKA loss =====
+        # ===== 在训练日志中分别输出 CE / CKA / OPD 损失 =====
         log_metrics = {}
         if getattr(outputs, "ce_loss", None) is not None:
             log_metrics["ce_loss"] = outputs.ce_loss.item()
         if getattr(outputs, "cka_loss", None) is not None:
             log_metrics["cka_loss"] = outputs.cka_loss.item()
+        if getattr(outputs, "opd_loss", None) is not None:
+            log_metrics["opd_loss"] = outputs.opd_loss.item()
+        if getattr(outputs, "keep_ratio", None) is not None:
+            log_metrics["keep_ratio"] = outputs.keep_ratio
         if log_metrics:
             self.log(log_metrics)
 
@@ -725,6 +761,15 @@ def main():
         config.task_id = model_args.task_id
         config.use_cka_loss = model_args.use_cka_loss
         config.cka_loss_weight = model_args.cka_loss_weight
+        # ===== OPD config 注入（模型 forward 通过 self.config 读取）=====
+        config.use_opd = model_args.use_opd
+        config.opd_keep_ratio = model_args.opd_keep_ratio
+        config.opd_tau = model_args.opd_tau
+        config.opd_temperature = model_args.opd_temperature
+        config.opd_loss_weight = model_args.opd_loss_weight
+        config.opd_margin_weight = model_args.opd_margin_weight
+        config.opd_evidence_deg = model_args.opd_evidence_deg
+        config.opd_drop_eval = model_args.opd_drop_eval
         model = InternVLChatModel.from_pretrained(
             model_args.model_name_or_path, torch_dtype=torch.bfloat16, config=config)
     else:
